@@ -200,7 +200,7 @@ func (m *RoomModel) setRoomDefaults(r *plugnmeet.CreateRoomReq) {
 	utils.SetRoomDefaultLockSettings(r)
 
 	// set default room settings
-	utils.SetDefaultRoomSettings(m.app.RoomDefaultSettings, r)
+	setDefaultRoomSettings(m.app.RoomDefaultSettings, r)
 
 	// copyright
 	copyrightConf := m.app.Client.CopyrightConf
@@ -256,6 +256,52 @@ func (m *RoomModel) setRoomDefaults(r *plugnmeet.CreateRoomReq) {
 		if (m.app.LivekitSipInfo == nil || !m.app.LivekitSipInfo.Enabled) && r.Metadata.RoomFeatures.SipDialInFeatures.IsAllow {
 			r.Metadata.RoomFeatures.SipDialInFeatures.IsAllow = false
 		}
+	}
+}
+
+// setDefaultRoomSettings applies server-wide room default settings without mutating s.
+// Replaces utils.SetDefaultRoomSettings in plugnmeet-protocol@v1.6.3, whose
+// create_room.go:216 mutates s.MaxNumBreakoutRooms on the first call and then
+// dereferences *s.MaxParticipants (nil panic when max_participants is unset) on
+// every subsequent call.
+func setDefaultRoomSettings(s *utils.RoomDefaultSettings, r *plugnmeet.CreateRoomReq) {
+	if s == nil {
+		return
+	}
+
+	if s.MaxParticipants != nil && *s.MaxParticipants > 0 {
+		if r.MaxParticipants != nil {
+			if *r.MaxParticipants == 0 || *r.MaxParticipants > *s.MaxParticipants {
+				r.MaxParticipants = new(*s.MaxParticipants)
+			}
+		} else {
+			r.MaxParticipants = new(*s.MaxParticipants)
+		}
+	}
+
+	if s.MaxDuration != nil && *s.MaxDuration > 0 {
+		if r.Metadata.RoomFeatures.RoomDuration != nil {
+			if *r.Metadata.RoomFeatures.RoomDuration == 0 || *r.Metadata.RoomFeatures.RoomDuration > *s.MaxDuration {
+				r.Metadata.RoomFeatures.RoomDuration = new(*s.MaxDuration)
+			}
+		} else {
+			r.Metadata.RoomFeatures.RoomDuration = new(*s.MaxDuration)
+		}
+	}
+
+	if r.EmptyTimeout == nil || *r.EmptyTimeout < 120 {
+		var et uint32 = 1800 // 1800 seconds = 30 minutes
+		r.EmptyTimeout = &et
+	}
+
+	// at present, we will allow max 16 rooms
+	var maxNum uint32 = 16
+	if s.MaxNumBreakoutRooms != nil && *s.MaxNumBreakoutRooms < maxNum {
+		maxNum = *s.MaxNumBreakoutRooms
+	}
+
+	if r.Metadata.RoomFeatures.BreakoutRoomFeatures.AllowedNumberRooms > maxNum {
+		r.Metadata.RoomFeatures.BreakoutRoomFeatures.AllowedNumberRooms = maxNum
 	}
 }
 

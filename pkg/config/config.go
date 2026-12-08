@@ -228,6 +228,10 @@ func InitAppConfig(appCnf *AppConfig) (*AppConfig, error) {
 	if appCnf.RoomDefaultSettings == nil {
 		appCnf.RoomDefaultSettings = &utils.RoomDefaultSettings{}
 	}
+	const maxBreakoutRooms uint32 = 16
+	if appCnf.RoomDefaultSettings.MaxNumBreakoutRooms == nil || *appCnf.RoomDefaultSettings.MaxNumBreakoutRooms > maxBreakoutRooms {
+		appCnf.RoomDefaultSettings.MaxNumBreakoutRooms = new(maxBreakoutRooms)
+	}
 	if appCnf.RoomDefaultSettings.MaxPreloadedWhiteboardFileSize == nil {
 		appCnf.RoomDefaultSettings.MaxPreloadedWhiteboardFileSize = new("5mb")
 	}
