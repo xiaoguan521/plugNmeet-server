@@ -27,14 +27,25 @@ func (m *NatsModel) OnAfterUserJoined(roomId, userId, calledFrom string) {
 			log.WithError(err).Error("Failed to get room user status")
 			return nil, err
 		}
-		if status == natsservice.UserStatusOnline {
+		if status == "" || status == natsservice.UserStatusTerminated || status == natsservice.UserStatusOnline {
 			// This is a frequent case due to pings, so we don't log it to avoid noise.
 			return nil, nil
 		}
+		if calledFrom == "HandleClientPing" && status != natsservice.UserStatusAdded {
+			return nil, nil
+		}
 
+		room, err := m.natsService.GetRoomInfo(roomId)
+		if err != nil {
+			return nil, err
+		}
+		if room == nil || !m.natsService.IsRoomStatusActive(room.Status) || m.natsService.IsUserExistInBlockList(roomId, userId) {
+			return nil, nil
+		}
 		log.Info("Handling user joined event")
-		if err = m.natsService.UpdateUserStatus(roomId, userId, natsservice.UserStatusOnline); err != nil {
+		if err = m.natsService.TransitionUserStatus(roomId, userId, status, natsservice.UserStatusOnline); err != nil {
 			log.WithError(err).WithField("status", natsservice.UserStatusOnline).Warn("failed to update user status")
+			return nil, err
 		}
 
 		userInfo, err := m.natsService.GetUserInfo(roomId, userId)
@@ -90,9 +101,35 @@ func (m *NatsModel) OnAfterUserDisconnected(roomId, userId, calledFrom string) {
 
 	key := fmt.Sprintf("user-disconnected-%s-%s", roomId, userId)
 	_, _, shared := m.sfGroup.Do(key, func() (interface{}, error) {
+		status, err := m.natsService.GetRoomUserStatus(roomId, userId)
+		if err == nil && status == natsservice.UserStatusTerminated {
+			// The terminal handler already notified the room and removed media.
+			// Only the disconnected socket's consumer and TURN lease remain.
+			creds, _ := m.natsService.GetUserTurnCredentials(roomId, userId)
+			if current, err := m.natsService.GetUserKeyValue(roomId, userId, natsservice.UserStatusKey); err == nil && current != nil && string(current.Value()) == natsservice.UserStatusTerminated {
+				m.natsService.DeleteConsumer(roomId, userId)
+				if creds != nil {
+					m.revokeTurnCredentials(creds, log)
+				}
+			}
+			return nil, nil
+		}
+		if err != nil || status != natsservice.UserStatusOnline {
+			return nil, err
+		}
+		// A background WebView can lose its signaling socket while the phone
+		// continues publishing. Only the same recently verified publisher counts.
+		// If it stops reporting, the ordinary finite janitor deadline still applies.
+		if sid := m.natsService.RecentNativeParticipant(roomId, userId); sid != "" {
+			if active, _ := m.lk.HasActiveNativeTwin(roomId, userId, sid); active {
+				log.Info("Keeping active native participant after signaling disconnect")
+				return nil, nil
+			}
+		}
 		// Immediately set status to disconnected and notify clients.
-		if err := m.natsService.UpdateUserStatus(roomId, userId, natsservice.UserStatusDisconnected); err != nil {
+		if err := m.natsService.TransitionUserStatus(roomId, userId, natsservice.UserStatusOnline, natsservice.UserStatusDisconnected); err != nil {
 			log.WithError(err).WithField("status", natsservice.UserStatusDisconnected).Warn("Failed to update user status")
+			return nil, err
 		}
 
 		// update analytics & db for the user leaving.
@@ -129,7 +166,7 @@ func (m *NatsModel) handleDelayedOfflineTasks(roomId, userId string, userInfo *p
 	turnCreds, _ := m.natsService.GetUserTurnCredentials(roomId, userId)
 
 	// Stage 1: Wait for the reconnection grace period (5s), checking every second.
-	reconnected, roomEnded := m.waitForReconnect(roomId, userId, 5*time.Second, 1*time.Second, log)
+	reconnected, roomEnded := m.waitForReconnect(roomId, userId, userInfo.GetUserSid(), 5*time.Second, 1*time.Second, log)
 	if reconnected {
 		log.Info("User reconnected within grace period, aborting offline tasks")
 		return
@@ -137,8 +174,9 @@ func (m *NatsModel) handleDelayedOfflineTasks(roomId, userId string, userInfo *p
 
 	// User is still disconnected, so mark as offline.
 	// We only log an error if the room hasn't ended, as the user's KV will be deleted soon anyway.
-	if err := m.natsService.UpdateUserStatus(roomId, userId, natsservice.UserStatusOffline); err != nil && !roomEnded {
+	if err := m.natsService.TransitionUserStatus(roomId, userId, natsservice.UserStatusDisconnected, natsservice.UserStatusOffline); err != nil && !roomEnded {
 		log.WithError(err).Warn("Failed to update user status to offline")
+		return
 	}
 
 	// Broadcast the final offline status as a single public event;
@@ -157,7 +195,7 @@ func (m *NatsModel) handleDelayedOfflineTasks(roomId, userId string, userInfo *p
 		log.Info("Room ended during grace period, skipping second wait and proceeding to final cleanup")
 	} else {
 		// Stage 2: Wait a bit longer (30s) before cleaning up, checking for changes every 5 seconds.
-		if reconnected, _ = m.waitForReconnect(roomId, userId, 30*time.Second, 5*time.Second, log); reconnected {
+		if reconnected, _ = m.waitForReconnect(roomId, userId, userInfo.GetUserSid(), 30*time.Second, 5*time.Second, log); reconnected {
 			log.Info("User reconnected before final cleanup, consumer will not be deleted")
 			return
 		}
@@ -180,13 +218,19 @@ func (m *NatsModel) handleDelayedOfflineTasks(roomId, userId string, userInfo *p
 
 // waitForReconnect periodically checks for user reconnection or if the room has ended.
 // Returns (reconnected bool, roomEnded bool).
-func (m *NatsModel) waitForReconnect(roomId, userId string, totalWait, interval time.Duration, log *logrus.Entry) (reconnected bool, roomEnded bool) {
+func (m *NatsModel) waitForReconnect(roomId, userId, userSID string, totalWait, interval time.Duration, log *logrus.Entry) (reconnected bool, roomEnded bool) {
 	// It checks for user reconnection or if the room has ended.
 	checkStatus := func() (bool, bool) {
 		// 1. Check if user reconnected (highest priority)
 		status, err := m.natsService.GetRoomUserStatus(roomId, userId)
-		if err == nil && status == natsservice.UserStatusOnline {
-			return true, false // User reconnected.
+		if err == nil && (status == natsservice.UserStatusOnline || status == natsservice.UserStatusAdded || status == natsservice.UserStatusTerminated) {
+			return true, false // Reconnected, freshly admitted, or already cleaned up.
+		}
+		if userSID != "" {
+			info, err := m.natsService.GetUserInfo(roomId, userId)
+			if err == nil && info.GetUserSid() != "" && info.GetUserSid() != userSID {
+				return true, false // A new login now owns this identity.
+			}
 		}
 
 		// 2. Check if room has ended.
@@ -216,8 +260,8 @@ func (m *NatsModel) waitForReconnect(roomId, userId string, totalWait, interval 
 	for {
 		select {
 		case <-timeout:
-			// Wait period is over.
-			return false, false
+			// The last ticker and timeout can become ready simultaneously.
+			return checkStatus()
 		case <-ticker.C:
 			if reconnected, roomEnded = checkStatus(); reconnected || roomEnded {
 				return

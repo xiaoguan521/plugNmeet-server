@@ -132,6 +132,9 @@ func (ac *AuthController) HandleVerifyHeaderToken(c fiber.Ctx) error {
 
 	rf, err := ac.NatsService.GetRoomInfo(claims.RoomId)
 	if err != nil {
+		if path == "/api/nativeHeartbeat" {
+			return c.SendStatus(fiber.StatusServiceUnavailable)
+		}
 		_ = c.SendStatus(errStatus)
 		return ac.sendVerificationRes(c, false, err.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
 	}
@@ -147,6 +150,9 @@ func (ac *AuthController) HandleVerifyHeaderToken(c fiber.Ctx) error {
 
 	if !strings.HasSuffix(path, "/verifyToken") && !strings.HasSuffix(path, "/getClientFiles") {
 		status, err := ac.NatsService.GetRoomUserStatus(claims.RoomId, claims.UserId)
+		if path == "/api/nativeHeartbeat" && (err != nil || status == natsservice.UserStatusAdded) {
+			return c.SendStatus(fiber.StatusServiceUnavailable)
+		}
 		if err != nil {
 			_ = c.SendStatus(errStatus)
 			return ac.sendVerificationRes(c, false, err.Error(), plugnmeet.StatusCode_INTERNAL_SERVER_ERROR)
@@ -193,6 +199,8 @@ func (ac *AuthController) HandleVerifyToken(c fiber.Ctx) error {
 	}
 	if status == "" {
 		return utils.SendCommonProtobufResponse(c, false, "notifications.user-info-not-found")
+	} else if status == natsservice.UserStatusTerminated {
+		return utils.SendCommonProtobufResponse(c, false, "notifications.room-disconnected-participant-removed")
 	} else if status == natsservice.UserStatusOnline {
 		return utils.SendCommonProtobufResponse(c, false, "notifications.room-disconnected-duplicate-entry")
 	}

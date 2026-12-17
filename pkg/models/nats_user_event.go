@@ -256,15 +256,22 @@ func (m *NatsModel) RenewPNMToken(roomId, userId, token string) {
 }
 
 func (m *NatsModel) HandleClientPing(roomId, userId string) {
-	// check user status
-	// if we found offline/disconnected, then we'll update
-	//  because the server may receive this join status a bit lately
-	// as user has sent ping request, this indicates the user is online
-	// OnAfterUserJoined will check the current status and act if the user was not online.
-	m.OnAfterUserJoined(roomId, userId, "HandleClientPing")
+	status, err := m.natsService.GetRoomUserStatus(roomId, userId)
+	if err != nil || !natsservice.CanReceiveClientPing(status) {
+		return
+	}
+	// Only the initial join can race the first PING. After a disconnect a
+	// real CONNECT event, not a delayed PING, restores the user's presence.
+	if status == natsservice.UserStatusAdded {
+		m.OnAfterUserJoined(roomId, userId, "HandleClientPing")
+		status, err = m.natsService.GetRoomUserStatus(roomId, userId)
+		if err != nil || status != natsservice.UserStatusOnline {
+			return
+		}
+	}
 
 	lastPing := fmt.Sprintf("%d", time.Now().UnixMilli())
-	err := m.natsService.UpdateUserKeyValue(roomId, userId, natsservice.UserLastPingAt, lastPing)
+	err = m.natsService.UpdateUserKeyValue(roomId, userId, natsservice.UserLastPingAt, lastPing)
 	if err != nil {
 		m.logger.Errorln(fmt.Sprintf("error updating user last ping for %s; roomId: %s; msg: %s", userId, roomId, err.Error()))
 	}

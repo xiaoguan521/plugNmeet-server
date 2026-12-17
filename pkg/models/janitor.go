@@ -31,6 +31,7 @@ type JanitorModel struct {
 	lk          *livekitservice.LivekitService
 	rm          *RoomModel
 	pm          *PollModel
+	um          *UserModel
 
 	artifactModel *ArtifactModel
 	logger        *logrus.Entry
@@ -53,6 +54,7 @@ type JanitorModelArgs struct {
 	Lk            *livekitservice.LivekitService
 	Rm            *RoomModel
 	Pm            *PollModel
+	Um            *UserModel
 	ArtifactModel *ArtifactModel
 	Logger        *logrus.Logger
 }
@@ -72,6 +74,7 @@ func NewJanitorModel(args JanitorModelArgs) *JanitorModel {
 		lk:            args.Lk,
 		rm:            args.Rm,
 		pm:            args.Pm,
+		um:            args.Um,
 		artifactModel: args.ArtifactModel,
 		natsService:   args.NatsService,
 		logger:        args.Logger.WithField("model", "janitor"),

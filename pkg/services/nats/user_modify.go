@@ -36,7 +36,12 @@ const (
 	UserStatusOnline       = "online"
 	UserStatusDisconnected = "disconnected"
 	UserStatusOffline      = "offline"
+	UserStatusTerminated   = "terminated"
 )
+
+func CanReceiveClientPing(status string) bool {
+	return status == UserStatusOnline || status == UserStatusAdded
+}
 
 // AddUser adds a new user to a room and stores their metadata in the consolidated bucket
 func (s *NatsService) AddUser(roomId, userId, name string, isAdmin, isPresenter bool, metadata *plugnmeet.UserMetadata, clientType plugnmeet.ClientType) error {
@@ -63,7 +68,6 @@ func (s *NatsService) AddUser(roomId, userId, name string, isAdmin, isPresenter 
 		UserIsPresenterKey:     fmt.Sprintf("%v", isPresenter),
 		UserMetadataKey:        mt,
 		UserLastPingAt:         "0",
-		UserStatusKey:          UserStatusAdded,
 		UserIsBlacklistedKey:   "false",
 		UserTurnCredentialsKey: "",
 		UserClientTypeKey:      clientType.String(),
@@ -79,12 +83,22 @@ func (s *NatsService) AddUser(roomId, userId, name string, isAdmin, isPresenter 
 		s.cs.setUserInfoCache(roomId, userId, field, v, rev)
 	}
 
-	// The watcher for user info is the same as the room watcher now.
+	// Publish "added" last so a concurrent initial PING never sees a partial user.
+	rev, err := kv.PutString(s.ctx, s.formatUserKey(userId, UserStatusKey), UserStatusAdded)
+	if err != nil {
+		return fmt.Errorf("failed to set initial user status: %w", err)
+	}
+	s.cs.setUserInfoCache(roomId, userId, UserStatusKey, UserStatusAdded, rev)
 	return nil
 }
 
 // UpdateUserStatus updates the status of a user in a room
 func (s *NatsService) UpdateUserStatus(roomId, userId string, status string) error {
+	return s.TransitionUserStatus(roomId, userId, "", status)
+}
+
+// TransitionUserStatus rejects a stale transition if another handler advanced the session.
+func (s *NatsService) TransitionUserStatus(roomId, userId, expected, status string) error {
 	// Retrieve the consolidated room bucket
 	kv, err := s.js.KeyValue(s.ctx, s.formatConsolidatedRoomBucket(roomId))
 	if err != nil {
@@ -94,8 +108,23 @@ func (s *NatsService) UpdateUserStatus(roomId, userId string, status string) err
 		return err
 	}
 
-	// Update user status in the room bucket
-	rev, err := kv.PutString(s.ctx, s.formatUserKey(userId, UserStatusKey), status)
+	// Fence stale disconnect/join events against terminal leave and new generations.
+	key := s.formatUserKey(userId, UserStatusKey)
+	current, err := kv.Get(s.ctx, key)
+	if err != nil {
+		return fmt.Errorf("failed to read current user status: %w", err)
+	}
+	previous := string(current.Value())
+	if previous == UserStatusTerminated {
+		return fmt.Errorf("meeting session has terminated")
+	}
+	if expected != "" && previous != expected {
+		return fmt.Errorf("meeting status changed from %s to %s", expected, previous)
+	}
+	if status == UserStatusTerminated && previous != UserStatusOnline {
+		return fmt.Errorf("only an online meeting session can be terminated")
+	}
+	rev, err := kv.Update(s.ctx, key, []byte(status), current.Revision())
 	if err != nil {
 		return fmt.Errorf("failed to update user status: %w", err)
 	}
@@ -123,7 +152,7 @@ func (s *NatsService) UpdateUserStatus(roomId, userId string, status string) err
 			// Manually update the cache
 			s.cs.setUserInfoCache(roomId, userId, UserJoinedAt, now, rev)
 		}
-	case UserStatusDisconnected, UserStatusOffline:
+	case UserStatusDisconnected, UserStatusOffline, UserStatusTerminated:
 		rev, err := kv.PutString(s.ctx, s.formatUserKey(userId, UserDisconnectedAt), now)
 		if err != nil {
 			return fmt.Errorf("failed to update disconnected time: %w", err)

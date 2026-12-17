@@ -2,6 +2,7 @@ package livekitservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -167,8 +168,8 @@ func (s *LivekitService) RemoveParticipant(roomId string, userId string) (*livek
 	defer cancel()
 
 	res, err := s.lkc.RemoveParticipant(ctx, &data)
-	if err != nil {
-		return nil, err
+	if isParticipantNotFound(err) {
+		err = nil // The web participant may already have disconnected.
 	}
 
 	// Also remove the native twin in hybrid mode.
@@ -180,7 +181,8 @@ func (s *LivekitService) RemoveParticipant(roomId string, userId string) (*livek
 		}
 		twinCtx, twinCancel := context.WithTimeout(s.ctx, time.Second*10)
 		defer twinCancel()
-		if _, twinErr := s.lkc.RemoveParticipant(twinCtx, &twinData); twinErr != nil {
+		if _, twinErr := s.lkc.RemoveParticipant(twinCtx, &twinData); twinErr != nil && !isParticipantNotFound(twinErr) {
+			err = errors.Join(err, twinErr)
 			s.logger.WithError(twinErr).WithFields(logrus.Fields{
 				"roomId":       roomId,
 				"userId":       userId,

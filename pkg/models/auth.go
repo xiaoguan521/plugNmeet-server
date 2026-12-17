@@ -77,6 +77,9 @@ func (m *AuthModel) RenewPNMToken(token string, roomId, userId string, gracefulP
 	if status == "" {
 		return "", errors.New("user not found")
 	}
+	if status == natsservice.UserStatusTerminated {
+		return "", errors.New("meeting session has terminated")
+	}
 
 	return auth.GeneratePlugNmeetJWTAccessToken(m.app.Client.ApiKey, m.app.Client.Secret, claims.UserId, *m.app.Client.TokenValidity, claims)
 }

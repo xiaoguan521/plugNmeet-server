@@ -2,6 +2,7 @@ package models
 
 import (
 	"encoding/json"
+	"fmt"
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
@@ -32,6 +33,10 @@ func (m *UserModel) RemoveParticipant(r *plugnmeet.RemoveParticipantReq) error {
 		return err
 	}
 
+	if err := m.markConnectedUserTerminated(r.RoomId, r.UserId); err != nil {
+		return err
+	}
+
 	if err := m.natsService.NotifyErrorMsg(r.RoomId, r.Msg, &r.UserId); err != nil {
 		log.WithError(err).Errorln("error notifying user with custom message")
 	}
@@ -46,10 +51,6 @@ func (m *UserModel) RemoveParticipant(r *plugnmeet.RemoveParticipantReq) error {
 		log.WithError(err).Errorln("error removing user from livekit, keep continuing")
 	}
 
-	if err = m.natsService.UpdateUserStatus(r.RoomId, r.UserId, natsservice.UserStatusOffline); err != nil {
-		log.WithError(err).Warnln("error updating user status to offline")
-	}
-
 	// finally, check if requested to block as well as
 	if r.BlockUser {
 		log.Infoln("blocking user")
@@ -60,6 +61,34 @@ func (m *UserModel) RemoveParticipant(r *plugnmeet.RemoveParticipantReq) error {
 	}
 
 	log.Infoln("Participant removed successfully")
+	return nil
+}
+
+// markConnectedUserTerminated records the leave itself because disconnect events can
+// arrive after the terminal state and must not mutate that state.
+func (m *UserModel) markConnectedUserTerminated(roomID, userID string) error {
+	if err := m.natsService.UpdateUserStatus(roomID, userID, natsservice.UserStatusTerminated); err != nil {
+		return err
+	}
+	info, _ := m.natsService.GetUserInfo(roomID, userID)
+	if info == nil {
+		info = &plugnmeet.NatsKvUserInfo{RoomId: roomID, UserId: userID}
+	}
+	if err := m.natsService.BroadcastSystemEventToRoom(plugnmeet.NatsMsgServerToClientEvents_USER_OFFLINE, roomID, info, nil); err != nil {
+		m.logger.WithError(err).Warn("Failed to publish terminal participant offline event")
+	}
+	m.analyticsModel.HandleEvent(&plugnmeet.AnalyticsDataMsg{
+		EventType: plugnmeet.AnalyticsEventType_ANALYTICS_EVENT_TYPE_USER,
+		EventName: plugnmeet.AnalyticsEvents_ANALYTICS_EVENT_USER_LEFT,
+		RoomId:    m.analyticsModel.analyticsRoomId(roomID),
+		UserId:    &userID,
+		HsetValue: new(fmt.Sprintf("%d", time.Now().UnixMilli())),
+	})
+	if roomInfo, err := m.natsService.GetRoomInfo(roomID); err == nil && roomInfo != nil {
+		if _, err := m.ds.IncrementOrDecrementNumParticipants(roomInfo.GetRoomSid(), "-"); err != nil {
+			m.logger.WithError(err).Warn("Failed to decrement participant count")
+		}
+	}
 	return nil
 }
 

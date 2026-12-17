@@ -145,11 +145,14 @@ func (s *NatsAuthController) setPermissionForClient(data *plugnmeet.PlugNmeetTok
 		return fmt.Errorf("user %s is in block list", userId)
 	}
 
-	userInfo, err := s.natsService.GetUserInfo(roomId, userId)
+	status, err := s.natsService.GetRoomUserStatus(roomId, userId)
 	if err != nil {
 		return err
 	}
-	if userInfo == nil {
+	if status == natsservice.UserStatusTerminated {
+		return errors.New("meeting session has terminated")
+	}
+	if status == "" {
 		return fmt.Errorf("user info not found for userId: %s, roomId: %s", userId, roomId)
 	}
 

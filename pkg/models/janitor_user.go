@@ -34,20 +34,44 @@ func (m *JanitorModel) checkOnlineUsersStatus() {
 					continue
 				}
 				lastPing := m.natsService.GetUserLastPing(roomId, u)
-				if lastPing == 0 {
-					m.changeUserStatus(roomId, u)
-					continue
-				}
-
-				// we'll compare
 				maxDiff := natsservice.UserOnlineMaxPingDiff.Milliseconds()
 				deadline := lastPing + maxDiff
 				now := time.Now().UnixMilli()
-				if now > deadline {
+				if lastPing == 0 || now > deadline {
+					info, err := m.natsService.GetUserInfo(roomId, u)
+					if err != nil {
+						userLog.WithError(err).Warn("Could not verify user before ping timeout cleanup")
+						continue
+					}
+					// CONNECT can arrive just before the very first PING. Use the
+					// online transition as its fixed deadline anchor in that case.
+					anchor := lastPing
+					if lastPing == 0 {
+						status, err := m.natsService.GetUserKeyValue(roomId, u, natsservice.UserStatusKey)
+						if err != nil || status == nil || string(status.Value()) != natsservice.UserStatusOnline {
+							continue
+						}
+						anchor = status.Created().UnixMilli()
+						deadline = anchor + maxDiff
+						if now <= deadline {
+							continue
+						}
+					}
+					// A media probe cannot reset the deadline.
+					if info.GetClientType() == plugnmeet.ClientType_HYBRID_WEB && natsservice.InNativePingGrace(now, anchor) {
+						active, probeErr := m.lk.HasActiveNativeTwin(roomId, u, "")
+						if active || probeErr != nil {
+							userLog.WithError(probeErr).Info("Deferring hybrid timeout within native heartbeat grace period")
+							continue
+						}
+					}
+					if m.natsService.GetUserLastPing(roomId, u) != lastPing {
+						continue // A heartbeat arrived while we checked LiveKit.
+					}
 					userLog.WithFields(logrus.Fields{
 						"lastPing":     time.UnixMilli(lastPing).Format(time.RFC3339),
 						"now":          time.UnixMilli(now).Format(time.RFC3339),
-						"diff_ms":      now - lastPing,
+						"diff_ms":      now - anchor,
 						"threshold_ms": maxDiff,
 						"over_by_ms":   now - deadline,
 					}).Warn("user missed ping deadline, marking as offline")
@@ -59,13 +83,12 @@ func (m *JanitorModel) checkOnlineUsersStatus() {
 }
 
 func (m *JanitorModel) changeUserStatus(roomId, userId string) {
-	// this user should be offline
-	_ = m.natsService.UpdateUserStatus(roomId, userId, natsservice.UserStatusOffline)
-
-	if info, err := m.natsService.GetUserInfo(roomId, userId); err == nil && info != nil {
-		// notify to the room
-		m.natsService.BroadcastUserInfoToRoom(plugnmeet.NatsMsgServerToClientEvents_USER_OFFLINE, roomId, userId, info)
-		// also try to silently remove this user from livekit as well
-		_, _ = m.lk.RemoveParticipant(roomId, userId)
+	// Set a terminal state before removing the media connections. A heartbeat is not rejoin.
+	if err := m.um.markConnectedUserTerminated(roomId, userId); err != nil {
+		m.logger.WithError(err).Warn("Could not mark expired session terminated")
+		return
+	}
+	if _, err := m.lk.RemoveParticipant(roomId, userId); err != nil {
+		m.logger.WithError(err).Warn("Failed to remove expired participant")
 	}
 }
